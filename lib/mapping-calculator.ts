@@ -130,6 +130,131 @@ function checkOverlaps(mappings: Mapping[]): void {
 }
 
 /**
+ * Checks if a host ID range conflicts with any existing host ID ranges
+ */
+function conflictsWithRanges(
+  hostStart: number,
+  hostEnd: number,
+  customMappings: Mapping[],
+  existingRanges: IdMapRange[]
+): boolean {
+  // Check conflicts with custom mappings
+  for (const mapping of customMappings) {
+    // Check if the ranges overlap
+    if (
+      (hostStart >= mapping.hostStart && hostStart <= mapping.hostEnd) ||
+      (hostEnd >= mapping.hostStart && hostEnd <= mapping.hostEnd) ||
+      (mapping.hostStart >= hostStart && mapping.hostStart <= hostEnd) ||
+      (mapping.hostEnd >= hostStart && mapping.hostEnd <= hostEnd)
+    ) {
+      return true;
+    }
+  }
+  
+  // Check conflicts with already-generated ranges
+  for (const range of existingRanges) {
+    const rangeHostEnd = range.hostStart + range.count - 1;
+    // Check if the ranges overlap
+    if (
+      (hostStart >= range.hostStart && hostStart <= rangeHostEnd) ||
+      (hostEnd >= range.hostStart && hostEnd <= rangeHostEnd) ||
+      (range.hostStart >= hostStart && range.hostStart <= hostEnd) ||
+      (rangeHostEnd >= hostStart && rangeHostEnd <= hostEnd)
+    ) {
+      return true;
+    }
+  }
+  
+  return false;
+}
+
+/**
+ * Finds the next available host ID start that doesn't conflict with custom mappings or existing ranges
+ * and maintains the default mapping pattern where possible
+ */
+function findNonConflictingHostStart(
+  containerStart: number,
+  count: number,
+  customMappings: Mapping[],
+  existingRanges: IdMapRange[]
+): number {
+  // Start with the default mapping
+  let hostStart = DEFAULT_HOST_START + containerStart;
+  let hostEnd = hostStart + count - 1;
+  
+  // If it doesn't conflict, use it
+  if (!conflictsWithRanges(hostStart, hostEnd, customMappings, existingRanges)) {
+    return hostStart;
+  }
+  
+  // Collect all host ID ranges (from custom mappings and existing ranges), sorted by start
+  const allRanges: Array<{ start: number; end: number }> = [];
+  
+  // Add custom mapping ranges
+  for (const mapping of customMappings) {
+    allRanges.push({ start: mapping.hostStart, end: mapping.hostEnd });
+  }
+  
+  // Add existing range ranges
+  for (const range of existingRanges) {
+    allRanges.push({
+      start: range.hostStart,
+      end: range.hostStart + range.count - 1,
+    });
+  }
+  
+  // Sort by start
+  allRanges.sort((a, b) => a.start - b.start);
+  
+  // Try to find a gap that fits our count
+  let candidateStart = hostStart;
+  let maxIterations = 1000; // Safety limit
+  let iterations = 0;
+  
+  while (iterations < maxIterations) {
+    iterations++;
+    
+    // Check if current candidate conflicts
+    const conflicts = conflictsWithRanges(
+      candidateStart,
+      candidateStart + count - 1,
+      customMappings,
+      existingRanges
+    );
+    
+    if (!conflicts) {
+      // Found a non-conflicting range
+      return candidateStart;
+    }
+    
+    // Find the next conflict and start after it
+    let nextConflictEnd = candidateStart - 1;
+    for (const range of allRanges) {
+      if (
+        range.start <= candidateStart + count - 1 &&
+        range.end > nextConflictEnd
+      ) {
+        nextConflictEnd = range.end;
+      }
+    }
+    
+    // Move candidate start to after the conflict
+    candidateStart = nextConflictEnd + 1;
+    
+    // Safety check
+    if (candidateStart + count - 1 > MAX_ID) {
+      throw new Error(
+        `Cannot find non-conflicting host ID range for container ${containerStart}-${containerStart + count - 1}. The range would exceed MAX_ID (${MAX_ID})`
+      );
+    }
+  }
+  
+  throw new Error(
+    `Cannot find non-conflicting host ID range for container ${containerStart}-${containerStart + count - 1} after ${maxIterations} iterations`
+  );
+}
+
+/**
  * Calculates LXC ID mappings for UIDs or GIDs.
  * 
  * The algorithm works as follows:
@@ -175,9 +300,15 @@ function calculateMappingsForType(mappings: Mapping[]): IdMapRange[] {
     const count = containerEnd - containerStart + 1;
     
     // If there's a gap before this mapping, fill it with default mapping
+    // but ensure it doesn't conflict with any custom mappings or existing ranges
     if (currentContainerStart < containerStart) {
       const gapCount = containerStart - currentContainerStart;
-      const gapHostStart = DEFAULT_HOST_START + currentContainerStart;
+      const gapHostStart = findNonConflictingHostStart(
+        currentContainerStart,
+        gapCount,
+        sortedMappings,
+        ranges
+      );
       ranges.push({
         containerStart: currentContainerStart,
         hostStart: gapHostStart,
@@ -197,9 +328,15 @@ function calculateMappingsForType(mappings: Mapping[]): IdMapRange[] {
   }
   
   // Fill the remaining range with default mapping
+  // but ensure it doesn't conflict with any custom mappings or existing ranges
   if (currentContainerStart <= MAX_ID) {
     const remainingCount = MAX_ID - currentContainerStart + 1;
-    const remainingHostStart = DEFAULT_HOST_START + currentContainerStart;
+    const remainingHostStart = findNonConflictingHostStart(
+      currentContainerStart,
+      remainingCount,
+      sortedMappings,
+      ranges
+    );
     ranges.push({
       containerStart: currentContainerStart,
       hostStart: remainingHostStart,
